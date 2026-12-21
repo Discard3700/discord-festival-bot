@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -15,10 +16,9 @@ var countdownCommand = &discordgo.ApplicationCommand{
 	Options:     []*discordgo.ApplicationCommandOption{festivalOption},
 }
 
-func countdownHandler(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
-	fest, err := resolveFestival(pool, i.ApplicationCommandData().Options)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+func countdownHandler(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
+	fest, ok := resolveFestival(ctx, s, i, pool, i.ApplicationCommandData().Options)
+	if !ok {
 		return
 	}
 

@@ -16,7 +16,6 @@ func TestLineupCommandRegistered(t *testing.T) {
 }
 
 func TestLineupCommandSubcommands(t *testing.T) {
-	var cmd *struct{ Options interface{} }
 	for _, c := range handlers.Commands() {
 		if c.Name == "lineup" {
 			want := []string{"now", "next", "day", "schedule", "artist"}
@@ -32,7 +31,6 @@ func TestLineupCommandSubcommands(t *testing.T) {
 			return
 		}
 	}
-	_ = cmd
 	t.Fatal("lineup command not found")
 }
 

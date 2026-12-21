@@ -45,11 +45,3 @@ func TestParseWeekday(t *testing.T) {
 		}
 	}
 }
-
-func TestFilterDayAlignment(t *testing.T) {
-	loc, _ := time.LoadLocation("America/Chicago")
-	friday := time.Date(2025, 7, 11, 20, 0, 0, 0, loc)
-	if friday.Weekday() != time.Friday {
-		t.Errorf("test date is not a Friday: %v", friday.Weekday())
-	}
-}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	_ "time/tzdata" // the scratch image has no timezone database, which FESTIVAL_TZ needs
 
 	"github.com/joho/godotenv"
 

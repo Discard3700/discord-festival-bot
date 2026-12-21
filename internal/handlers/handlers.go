@@ -1,13 +1,19 @@
 package handlers
 
 import (
+	"context"
 	"log"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type handler func(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool)
+// queryTimeout bounds a command's database work. Discord drops an interaction
+// that isn't answered within 3 seconds, so this leaves time to report a failure.
+const queryTimeout = 2 * time.Second
+
+type handler func(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool)
 
 var registry = map[string]handler{
 	"ping":      pingHandler,
@@ -39,6 +45,8 @@ func Router(pool *pgxpool.Pool) func(*discordgo.Session, *discordgo.InteractionC
 			log.Printf("unknown command: %s", name)
 			return
 		}
-		h(s, i, pool)
+		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		defer cancel()
+		h(ctx, s, i, pool)
 	}
 }
