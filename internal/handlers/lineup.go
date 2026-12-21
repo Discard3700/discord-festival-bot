@@ -2,9 +2,9 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -12,6 +12,8 @@ import (
 
 	"github.com/Discard3700/discord-festival-bot/internal/lineup"
 )
+
+type options = []*discordgo.ApplicationCommandInteractionDataOption
 
 var festivalOption = &discordgo.ApplicationCommandOption{
 	Type:        discordgo.ApplicationCommandOptionString,
@@ -79,40 +81,55 @@ var lineupCommand = &discordgo.ApplicationCommand{
 	},
 }
 
-func lineupHandler(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
+func lineupHandler(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
 	sub := i.ApplicationCommandData().Options[0]
 	switch sub.Name {
 	case "now":
-		lineupNow(s, i, pool, sub.Options)
+		lineupNow(ctx, s, i, pool, sub.Options)
 	case "next":
-		lineupNext(s, i, pool, sub.Options)
+		lineupNext(ctx, s, i, pool, sub.Options)
 	case "day":
-		lineupDay(s, i, pool, sub.Options)
+		lineupDay(ctx, s, i, pool, sub.Options)
 	case "schedule":
-		lineupSchedule(s, i, pool, sub.Options)
+		lineupSchedule(ctx, s, i, pool, sub.Options)
 	case "artist":
-		lineupArtist(s, i, pool, sub.Options)
+		lineupArtist(ctx, s, i, pool, sub.Options)
 	default:
 		respond(s, i, "Unknown subcommand.")
 	}
 }
 
-// resolveFestival looks up by slug if given, otherwise returns the default.
-func resolveFestival(pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) (*lineup.Festival, error) {
-	slug := optString(opts, "festival")
-	if slug != "" {
-		return lineup.FestivalBySlug(context.Background(), pool, slug)
+// resolveFestival looks up the festival option, or the default festival if it
+// wasn't given. If that fails it tells the user and returns false.
+func resolveFestival(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) (*lineup.Festival, bool) {
+	var fest *lineup.Festival
+	var err error
+	notFound := "❌ No festivals found — run `make import` first."
+	if slug := optString(opts, "festival"); slug != "" {
+		notFound = fmt.Sprintf("❌ Festival %q not found.", slug)
+		fest, err = lineup.FestivalBySlug(ctx, pool, slug)
+	} else {
+		fest, err = lineup.DefaultFestival(ctx, pool)
 	}
-	return lineup.DefaultFestival(context.Background(), pool)
+
+	switch {
+	case err == nil:
+		return fest, true
+	case errors.Is(err, lineup.ErrNoFestival):
+		respond(s, i, notFound)
+	default:
+		log.Printf("resolve festival: %v", err)
+		respond(s, i, "Failed to look up the festival.")
+	}
+	return nil, false
 }
 
-func lineupNow(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+func lineupNow(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
-	artists, err := lineup.NowPlaying(context.Background(), pool, fest.ID)
+	artists, err := lineup.NowPlaying(ctx, pool, fest.ID)
 	if err != nil {
 		log.Printf("lineup now: %v", err)
 		respond(s, i, "Failed to fetch lineup.")
@@ -132,13 +149,12 @@ func lineupNow(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpo
 	})
 }
 
-func lineupNext(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+func lineupNext(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
-	artists, err := lineup.NextPlaying(context.Background(), pool, fest.ID)
+	artists, err := lineup.NextPlaying(ctx, pool, fest.ID)
 	if err != nil {
 		log.Printf("lineup next: %v", err)
 		respond(s, i, "Failed to fetch lineup.")
@@ -158,7 +174,7 @@ func lineupNext(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxp
 	})
 }
 
-func lineupDay(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
+func lineupDay(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
 	dayStr := optString(opts, "day")
 	stage := optString(opts, "stage")
 
@@ -168,21 +184,20 @@ func lineupDay(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpo
 		return
 	}
 
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
 	loc := festivalLoc()
-	artists, err := lineup.ByDay(context.Background(), pool, fest.ID, day, stage, loc)
+	artists, err := lineup.ByDay(ctx, pool, fest.ID, day, stage, loc)
 	if err != nil {
 		log.Printf("lineup day: %v", err)
 		respond(s, i, "Failed to fetch lineup.")
 		return
 	}
 
-	dayTitle := capitalize(dayStr)
+	dayTitle := day.String()
 	if len(artists) == 0 {
 		msg := fmt.Sprintf("No sets found for **%s** at %s.", dayTitle, fest.Name)
 		if stage != "" {
@@ -199,20 +214,19 @@ func lineupDay(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpo
 	respondEmbed(s, i, &discordgo.MessageEmbed{
 		Title:  title,
 		Color:  0x6366F1,
-		Fields: groupByStage(artists, loc),
+		Fields: embedFields(dayGroups(artists, loc)),
 	})
 }
 
-func lineupArtist(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
+func lineupArtist(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
 	name := optString(opts, "name")
 
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
-	artists, err := lineup.ByArtist(context.Background(), pool, fest.ID, name)
+	artists, err := lineup.ByArtist(ctx, pool, fest.ID, name)
 	if err != nil {
 		log.Printf("lineup artist: %v", err)
 		respond(s, i, "Failed to fetch lineup.")
@@ -237,14 +251,13 @@ func lineupArtist(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pg
 	})
 }
 
-func lineupSchedule(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+func lineupSchedule(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
-	artists, err := lineup.AllArtists(context.Background(), pool, fest.ID)
+	artists, err := lineup.AllArtists(ctx, pool, fest.ID)
 	if err != nil {
 		log.Printf("lineup schedule: %v", err)
 		respond(s, i, "Failed to fetch lineup.")
@@ -255,104 +268,76 @@ func lineupSchedule(s *discordgo.Session, i *discordgo.InteractionCreate, pool *
 		return
 	}
 
-	loc := festivalLoc()
-
-	type dayGroup struct {
-		label   string
-		artists []lineup.Artist
-	}
-	var days []dayGroup
-	seen := map[string]int{}
-	for _, a := range artists {
-		label := a.StartsAt.In(loc).Format("Monday, Jan 2")
-		if idx, ok := seen[label]; ok {
-			days[idx].artists = append(days[idx].artists, a)
-		} else {
-			seen[label] = len(days)
-			days = append(days, dayGroup{label: label, artists: []lineup.Artist{a}})
-		}
-	}
-
-	const maxFieldLen = 1000
-	fields := make([]*discordgo.MessageEmbedField, 0, len(days))
-	for _, day := range days {
-		stageOrder := []string{}
-		stageGroups := map[string][]lineup.Artist{}
-		for _, a := range day.artists {
-			if _, ok := stageGroups[a.Stage]; !ok {
-				stageOrder = append(stageOrder, a.Stage)
-			}
-			stageGroups[a.Stage] = append(stageGroups[a.Stage], a)
-		}
-
-		var sb strings.Builder
-	outer:
-		for _, stage := range stageOrder {
-			fmt.Fprintf(&sb, "**%s**\n", stage)
-			for _, a := range stageGroups[stage] {
-				line := fmt.Sprintf("• %s  %s–%s\n", a.Name, fmtTime(a.StartsAt, loc), fmtTime(a.EndsAt, loc))
-				if sb.Len()+len(line) > maxFieldLen {
-					sb.WriteString("• *…and more*\n")
-					break outer
-				}
-				sb.WriteString(line)
-			}
-		}
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:  day.label,
-			Value: sb.String(),
-		})
-	}
-
 	respondEmbed(s, i, &discordgo.MessageEmbed{
 		Title:  fmt.Sprintf("📋 Full Schedule — %s", fest.Name),
 		Color:  0x8B5CF6,
-		Fields: fields,
+		Fields: embedFields(scheduleGroups(artists, festivalLoc())),
 	})
 }
 
-func groupByStage(artists []lineup.Artist, loc *time.Location) []*discordgo.MessageEmbedField {
-	order := []string{}
-	groups := map[string][]lineup.Artist{}
-	for _, a := range artists {
-		if _, seen := groups[a.Stage]; !seen {
-			order = append(order, a.Stage)
+// dayGroups lists one day's sets under each stage.
+func dayGroups(artists []lineup.Artist, loc *time.Location) []lineGroup {
+	groups := groupBy(artists, func(a lineup.Artist) string { return a.Stage })
+	out := make([]lineGroup, len(groups))
+	for n, stage := range groups {
+		out[n].name = stage.key
+		for _, a := range stage.artists {
+			out[n].lines = append(out[n].lines,
+				fmt.Sprintf("**%s** %s–%s", a.Name, fmtTime(a.StartsAt, loc), fmtTime(a.EndsAt, loc)))
 		}
-		groups[a.Stage] = append(groups[a.Stage], a)
 	}
+	return out
+}
 
-	fields := make([]*discordgo.MessageEmbedField, 0, len(order))
-	for _, stage := range order {
-		var sb strings.Builder
-		for _, a := range groups[stage] {
-			fmt.Fprintf(&sb, "**%s** %s–%s\n", a.Name, fmtTime(a.StartsAt, loc), fmtTime(a.EndsAt, loc))
+// scheduleGroups lists every set under each day, split by stage.
+func scheduleGroups(artists []lineup.Artist, loc *time.Location) []lineGroup {
+	days := groupBy(artists, func(a lineup.Artist) string { return a.StartsAt.In(loc).Format("Monday, Jan 2") })
+	out := make([]lineGroup, len(days))
+	for n, day := range days {
+		out[n].name = day.key
+		for _, stage := range groupBy(day.artists, func(a lineup.Artist) string { return a.Stage }) {
+			out[n].lines = append(out[n].lines, "**"+stage.key+"**")
+			for _, a := range stage.artists {
+				out[n].lines = append(out[n].lines,
+					fmt.Sprintf("• %s  %s–%s", a.Name, fmtTime(a.StartsAt, loc), fmtTime(a.EndsAt, loc)))
+			}
 		}
-		fields = append(fields, &discordgo.MessageEmbedField{
-			Name:  stage,
-			Value: sb.String(),
-		})
 	}
-	return fields
+	return out
+}
+
+type artistGroup struct {
+	key     string
+	artists []lineup.Artist
+}
+
+// groupBy splits artists by key, keeping the order in which keys first appear.
+func groupBy(artists []lineup.Artist, key func(lineup.Artist) string) []artistGroup {
+	var groups []artistGroup
+	index := map[string]int{}
+	for _, a := range artists {
+		k := key(a)
+		n, seen := index[k]
+		if !seen {
+			n = len(groups)
+			index[k] = n
+			groups = append(groups, artistGroup{key: k})
+		}
+		groups[n].artists = append(groups[n].artists, a)
+	}
+	return groups
 }
 
 func formatList(artists []lineup.Artist, line func(lineup.Artist) string) string {
-	var sb strings.Builder
-	for _, a := range artists {
-		sb.WriteString(line(a))
-		sb.WriteByte('\n')
+	lines := make([]string, len(artists))
+	for n, a := range artists {
+		lines[n] = line(a)
 	}
-	return sb.String()
+	return joinLines(lines, maxDescription)
 }
 
 func fmtTime(t time.Time, loc *time.Location) string {
 	return t.In(loc).Format("3:04 PM")
-}
-
-func capitalize(s string) string {
-	if s == "" {
-		return s
-	}
-	return strings.ToUpper(s[:1]) + strings.ToLower(s[1:])
 }
 
 var globalLoc *time.Location
@@ -366,29 +351,11 @@ func festivalLoc() *time.Location {
 	return time.UTC
 }
 
-func optString(opts []*discordgo.ApplicationCommandInteractionDataOption, name string) string {
+func optString(opts options, name string) string {
 	for _, o := range opts {
 		if o.Name == name {
 			return o.StringValue()
 		}
 	}
 	return ""
-}
-
-func respond(s *discordgo.Session, i *discordgo.InteractionCreate, msg string) {
-	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{Content: msg},
-	}); err != nil {
-		log.Printf("respond: %v", err)
-	}
-}
-
-func respondEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embed *discordgo.MessageEmbed) {
-	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{Embeds: []*discordgo.MessageEmbed{embed}},
-	}); err != nil {
-		log.Printf("respondEmbed: %v", err)
-	}
 }

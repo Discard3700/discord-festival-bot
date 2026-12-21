@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -76,31 +75,30 @@ var remindCommand = &discordgo.ApplicationCommand{
 	},
 }
 
-func remindHandler(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
+func remindHandler(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool) {
 	sub := i.ApplicationCommandData().Options[0]
 	switch sub.Name {
 	case "add":
-		remindAdd(s, i, pool, sub.Options)
+		remindAdd(ctx, s, i, pool, sub.Options)
 	case "list":
-		remindList(s, i, pool, sub.Options)
+		remindList(ctx, s, i, pool, sub.Options)
 	case "cancel":
-		remindCancel(s, i, pool, sub.Options)
+		remindCancel(ctx, s, i, pool, sub.Options)
 	default:
 		respond(s, i, "Unknown subcommand.")
 	}
 }
 
-func remindAdd(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
+func remindAdd(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
 	artistName := optString(opts, "artist")
 	minutes := optIntDefault(opts, "minutes", 30)
 
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
-	artists, err := lineup.ByArtist(context.Background(), pool, fest.ID, artistName)
+	artists, err := lineup.ByArtist(ctx, pool, fest.ID, artistName)
 	if err != nil {
 		log.Printf("remind add: %v", err)
 		respond(s, i, "Failed to look up artist.")
@@ -113,14 +111,13 @@ func remindAdd(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpo
 
 	loc := festivalLoc()
 	ch := reminderChannel(i)
-	ctx := context.Background()
 
 	var created []string
 	for _, a := range artists {
 		remindAt := a.StartsAt.Add(-time.Duration(minutes) * time.Minute)
 		if remindAt.Before(time.Now()) {
 			created = append(created, fmt.Sprintf("⚠️ **%s** (%s at %s) — set already started or reminder time passed",
-				a.Name, a.Stage, a.StartsAt.In(loc).Format("3:04 PM")))
+				a.Name, a.Stage, fmtTime(a.StartsAt, loc)))
 			continue
 		}
 		if err := reminder.Create(ctx, pool, a.ID, ch, remindAt); err != nil {
@@ -131,25 +128,24 @@ func remindAdd(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpo
 		created = append(created, fmt.Sprintf("✅ **%s** — %s on %s, reminder at **%s**",
 			a.Name, a.Stage,
 			a.StartsAt.In(loc).Format("3:04 PM Mon"),
-			remindAt.In(loc).Format("3:04 PM"),
+			fmtTime(remindAt, loc),
 		))
 	}
 
 	respondEmbed(s, i, &discordgo.MessageEmbed{
 		Title:       fmt.Sprintf("🔔 Reminder%s Set — %s", pluralS(len(created)), fest.Name),
 		Color:       0xFF6B35,
-		Description: strings.Join(created, "\n"),
+		Description: joinLines(created, maxDescription),
 	})
 }
 
-func remindList(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+func remindList(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
-	pending, err := reminder.Pending(context.Background(), pool, fest.ID)
+	pending, err := reminder.Pending(ctx, pool, fest.ID)
 	if err != nil {
 		log.Printf("remind list: %v", err)
 		respond(s, i, "Failed to fetch reminders.")
@@ -161,32 +157,31 @@ func remindList(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxp
 	}
 
 	loc := festivalLoc()
-	var sb strings.Builder
-	for _, r := range pending {
-		fmt.Fprintf(&sb, "🔔 **%s** — %s at %s *(reminder at %s)*\n",
+	lines := make([]string, len(pending))
+	for n, r := range pending {
+		lines[n] = fmt.Sprintf("🔔 **%s** — %s at %s *(reminder at %s)*",
 			r.ArtistName, r.Stage,
 			r.StartsAt.In(loc).Format("3:04 PM Mon"),
-			r.RemindAt.In(loc).Format("3:04 PM"),
+			fmtTime(r.RemindAt, loc),
 		)
 	}
 
 	respondEmbed(s, i, &discordgo.MessageEmbed{
 		Title:       fmt.Sprintf("📋 Pending Reminders — %s", fest.Name),
 		Color:       0xFF6B35,
-		Description: sb.String(),
+		Description: joinLines(lines, maxDescription),
 	})
 }
 
-func remindCancel(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts []*discordgo.ApplicationCommandInteractionDataOption) {
+func remindCancel(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, pool *pgxpool.Pool, opts options) {
 	artistName := optString(opts, "artist")
 
-	fest, err := resolveFestival(pool, opts)
-	if err != nil {
-		respond(s, i, fmt.Sprintf("❌ %v", err))
+	fest, ok := resolveFestival(ctx, s, i, pool, opts)
+	if !ok {
 		return
 	}
 
-	artists, err := lineup.ByArtist(context.Background(), pool, fest.ID, artistName)
+	artists, err := lineup.ByArtist(ctx, pool, fest.ID, artistName)
 	if err != nil {
 		log.Printf("remind cancel: %v", err)
 		respond(s, i, "Failed to look up artist.")
@@ -197,7 +192,6 @@ func remindCancel(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pg
 		return
 	}
 
-	ctx := context.Background()
 	total := int64(0)
 	for _, a := range artists {
 		n, err := reminder.CancelByArtist(ctx, pool, a.ID)
@@ -214,7 +208,7 @@ func remindCancel(s *discordgo.Session, i *discordgo.InteractionCreate, pool *pg
 	respond(s, i, fmt.Sprintf("✅ Cancelled %d reminder%s for %q.", total, pluralS(int(total)), artistName))
 }
 
-func optIntDefault(opts []*discordgo.ApplicationCommandInteractionDataOption, name string, def int) int {
+func optIntDefault(opts options, name string, def int) int {
 	for _, o := range opts {
 		if o.Name == name {
 			return int(o.IntValue())

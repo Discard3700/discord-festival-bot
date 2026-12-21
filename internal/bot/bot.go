@@ -17,7 +17,6 @@ type Bot struct {
 	cfg     *config.Config
 	pool    *pgxpool.Pool
 	poller  *reminder.Poller
-	cmds    []*discordgo.ApplicationCommand
 }
 
 func New(cfg *config.Config, pool *pgxpool.Pool) (*Bot, error) {
@@ -50,8 +49,7 @@ func (b *Bot) Start() error {
 	if err != nil {
 		return fmt.Errorf("register commands: %w", err)
 	}
-	b.cmds = registered
-	log.Printf("registered %d slash command(s)", len(b.cmds))
+	log.Printf("registered %d slash command(s)", len(registered))
 
 	b.poller.Start()
 	log.Println("reminder poller started")

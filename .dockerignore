@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+.env
+bin/
+*.md
+lineup*.json
+Makefile
+Dockerfile
+docker-compose.yml
+.dockerignore
+.gitignore

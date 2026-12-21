@@ -56,78 +56,66 @@ func UpsertFestival(ctx context.Context, pool *pgxpool.Pool, f Festival) (int, e
 	return id, err
 }
 
+// ErrNoFestival is returned when no festival matches.
+var ErrNoFestival = errors.New("festival not found")
+
+const festivalCols = `SELECT id, name, slug, starts_at, ends_at FROM festivals`
+
+// DefaultFestival returns the festival that is on now, else the next one to
+// start, else the last one to have ended.
 func DefaultFestival(ctx context.Context, pool *pgxpool.Pool) (*Festival, error) {
-	for _, q := range []string{
-		`SELECT id, name, slug, starts_at, ends_at FROM festivals WHERE NOW() BETWEEN starts_at AND ends_at ORDER BY starts_at LIMIT 1`,
-		`SELECT id, name, slug, starts_at, ends_at FROM festivals WHERE starts_at > NOW() ORDER BY starts_at LIMIT 1`,
-		`SELECT id, name, slug, starts_at, ends_at FROM festivals WHERE ends_at < NOW() ORDER BY ends_at DESC LIMIT 1`,
-	} {
-		var f Festival
-		err := pool.QueryRow(ctx, q).Scan(&f.ID, &f.Name, &f.Slug, &f.StartsAt, &f.EndsAt)
-		if err == nil {
-			return &f, nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("festival query: %w", err)
-		}
-	}
-	return nil, fmt.Errorf("no festivals found — run 'make import' first")
+	return queryFestival(ctx, pool, ` ORDER BY
+		CASE WHEN NOW() BETWEEN starts_at AND ends_at THEN 0 WHEN starts_at > NOW() THEN 1 ELSE 2 END,
+		CASE WHEN ends_at >= NOW() THEN starts_at END,
+		ends_at DESC
+		LIMIT 1`)
 }
 
 func FestivalBySlug(ctx context.Context, pool *pgxpool.Pool, slug string) (*Festival, error) {
-	var f Festival
-	err := pool.QueryRow(ctx,
-		`SELECT id, name, slug, starts_at, ends_at FROM festivals WHERE slug = $1`, slug,
-	).Scan(&f.ID, &f.Name, &f.Slug, &f.StartsAt, &f.EndsAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("festival %q not found", slug)
-	}
-	return &f, err
+	return queryFestival(ctx, pool, ` WHERE slug = $1`, slug)
 }
 
+func queryFestival(ctx context.Context, pool *pgxpool.Pool, clauses string, args ...any) (*Festival, error) {
+	var f Festival
+	err := pool.QueryRow(ctx, festivalCols+clauses, args...).Scan(&f.ID, &f.Name, &f.Slug, &f.StartsAt, &f.EndsAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoFestival
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query festival: %w", err)
+	}
+	return &f, nil
+}
+
+// artistCols must list the columns in the order of Artist's fields.
 const artistCols = `SELECT id, festival_id, name, stage, starts_at, ends_at FROM artists`
 
-func AllArtists(ctx context.Context, pool *pgxpool.Pool, festivalID int) ([]Artist, error) {
-	rows, err := pool.Query(ctx,
-		artistCols+` WHERE festival_id = $1 ORDER BY starts_at, stage`, festivalID)
+func queryArtists(ctx context.Context, pool *pgxpool.Pool, clauses string, args ...any) ([]Artist, error) {
+	rows, err := pool.Query(ctx, artistCols+clauses, args...)
 	if err != nil {
-		return nil, fmt.Errorf("all artists: %w", err)
+		return nil, fmt.Errorf("query artists: %w", err)
 	}
-	defer rows.Close()
-	return collectArtists(rows)
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Artist])
+}
+
+func AllArtists(ctx context.Context, pool *pgxpool.Pool, festivalID int) ([]Artist, error) {
+	return queryArtists(ctx, pool, ` WHERE festival_id = $1 ORDER BY starts_at, stage`, festivalID)
 }
 
 func NowPlaying(ctx context.Context, pool *pgxpool.Pool, festivalID int) ([]Artist, error) {
-	rows, err := pool.Query(ctx,
-		artistCols+` WHERE festival_id = $1 AND NOW() BETWEEN starts_at AND ends_at ORDER BY stage, starts_at`,
-		festivalID)
-	if err != nil {
-		return nil, fmt.Errorf("now playing: %w", err)
-	}
-	defer rows.Close()
-	return collectArtists(rows)
+	return queryArtists(ctx, pool,
+		` WHERE festival_id = $1 AND NOW() BETWEEN starts_at AND ends_at ORDER BY stage, starts_at`, festivalID)
 }
 
 func NextPlaying(ctx context.Context, pool *pgxpool.Pool, festivalID int) ([]Artist, error) {
-	rows, err := pool.Query(ctx,
-		artistCols+` WHERE festival_id = $1 AND starts_at > NOW() AND starts_at <= NOW() + INTERVAL '1 hour' ORDER BY starts_at, stage`,
+	return queryArtists(ctx, pool,
+		` WHERE festival_id = $1 AND starts_at > NOW() AND starts_at <= NOW() + INTERVAL '1 hour' ORDER BY starts_at, stage`,
 		festivalID)
-	if err != nil {
-		return nil, fmt.Errorf("next playing: %w", err)
-	}
-	defer rows.Close()
-	return collectArtists(rows)
 }
 
 func ByDay(ctx context.Context, pool *pgxpool.Pool, festivalID int, day time.Weekday, stage string, loc *time.Location) ([]Artist, error) {
-	rows, err := pool.Query(ctx,
-		artistCols+` WHERE festival_id = $1 AND ($2 = '' OR stage ILIKE $2) ORDER BY stage, starts_at`,
-		festivalID, stage)
-	if err != nil {
-		return nil, fmt.Errorf("by day: %w", err)
-	}
-	defer rows.Close()
-	all, err := collectArtists(rows)
+	all, err := queryArtists(ctx, pool,
+		` WHERE festival_id = $1 AND ($2 = '' OR stage ILIKE $2) ORDER BY stage, starts_at`, festivalID, stage)
 	if err != nil {
 		return nil, err
 	}
@@ -135,14 +123,8 @@ func ByDay(ctx context.Context, pool *pgxpool.Pool, festivalID int, day time.Wee
 }
 
 func ByArtist(ctx context.Context, pool *pgxpool.Pool, festivalID int, name string) ([]Artist, error) {
-	rows, err := pool.Query(ctx,
-		artistCols+` WHERE festival_id = $1 AND name ILIKE '%' || $2 || '%' ORDER BY starts_at`,
-		festivalID, name)
-	if err != nil {
-		return nil, fmt.Errorf("by artist: %w", err)
-	}
-	defer rows.Close()
-	return collectArtists(rows)
+	return queryArtists(ctx, pool,
+		` WHERE festival_id = $1 AND name ILIKE '%' || $2 || '%' ORDER BY starts_at`, festivalID, name)
 }
 
 func Upsert(ctx context.Context, pool *pgxpool.Pool, a Artist) error {
@@ -163,16 +145,4 @@ func filterDay(artists []Artist, day time.Weekday, loc *time.Location) []Artist 
 		}
 	}
 	return out
-}
-
-func collectArtists(rows pgx.Rows) ([]Artist, error) {
-	var artists []Artist
-	for rows.Next() {
-		var a Artist
-		if err := rows.Scan(&a.ID, &a.FestivalID, &a.Name, &a.Stage, &a.StartsAt, &a.EndsAt); err != nil {
-			return nil, fmt.Errorf("scan artist: %w", err)
-		}
-		artists = append(artists, a)
-	}
-	return artists, rows.Err()
 }

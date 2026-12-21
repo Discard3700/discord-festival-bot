@@ -35,7 +35,6 @@ func integrationPool(t *testing.T) *pgxpool.Pool {
 func TestCreateAndPending(t *testing.T) {
 	pool := integrationPool(t)
 	ctx := context.Background()
-	loc := time.UTC
 
 	// Create a festival and artist to attach the reminder to.
 	festID, err := lineup.UpsertFestival(ctx, pool, lineup.Festival{
@@ -81,8 +80,8 @@ func TestCreateAndPending(t *testing.T) {
 			if r.ChannelID != "test-channel" {
 				t.Errorf("ChannelID = %q, want %q", r.ChannelID, "test-channel")
 			}
-			if !r.RemindAt.In(loc).Equal(remindAt.In(loc).Truncate(time.Second)) {
-				// allow 1s tolerance
+			if diff := r.RemindAt.Sub(remindAt).Abs(); diff > time.Second {
+				t.Errorf("RemindAt = %v, want %v", r.RemindAt, remindAt)
 			}
 		}
 	}
